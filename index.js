@@ -988,6 +988,78 @@ app.patch(
   })
 );
 
+// ---------- Dashboard summary stats ----------
+app.get(
+  "/api/vendor/stats",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const [vendorServices, vendorBookings] = await Promise.all([
+      services.find({ vendorId: req.user.id }).sort({ createdAt: -1 }).toArray(),
+      bookings.find({ vendorId: req.user.id }).sort({ createdAt: -1 }).toArray(),
+    ]);
+
+    const premium = isPremiumUser(req.user);
+    const activeServices = vendorServices.filter(
+      (doc) => doc.status === "approved" && doc.isActive !== false
+    );
+    const slotsUsed = vendorServices.filter(
+      (doc) => doc.isActive !== false && ["pending", "approved"].includes(doc.status)
+    );
+
+    const pendingBookings = vendorBookings.filter((doc) => doc.status === "pending");
+    const acceptedBookings = vendorBookings.filter((doc) => doc.status === "accepted");
+    const rejectedBookings = vendorBookings.filter((doc) => doc.status === "rejected");
+
+    const recentBookings = await populateBookings(vendorBookings.slice(0, 5));
+
+    res.json({
+      success: true,
+      stats: {
+        totalServices: vendorServices.length,
+        activeServices: activeServices.length,
+        pendingServices: vendorServices.filter((doc) => doc.status === "pending").length,
+        pendingBookings: pendingBookings.length,
+        acceptedBookings: acceptedBookings.length,
+        rejectedBookings: rejectedBookings.length,
+        totalBookings: vendorBookings.length,
+        subscriptionPlan: premium ? "premium" : "free",
+        subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+        activeSlotsUsed: slotsUsed.length,
+        activeSlotsLimit: premium ? null : FREE_SERVICE_LIMIT,
+      },
+      recentBookings,
+      recentServices: vendorServices.slice(0, 3).map((doc) => serializeService(doc)),
+    });
+  })
+);
+
+app.get(
+  "/api/customer/stats",
+  requireAuth,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const docs = await bookings.find({ customerId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    const all = await populateBookings(docs);
+    const counts = {
+      totalBookings: docs.length,
+      pendingBookings: docs.filter((doc) => doc.status === "pending").length,
+      acceptedBookings: docs.filter((doc) => doc.status === "accepted").length,
+      rejectedBookings: docs.filter((doc) => doc.status === "rejected").length,
+      cancelledBookings: docs.filter((doc) => doc.status === "cancelled").length,
+    };
+    const estimatedBudget = all
+      .filter((item) => ["pending", "accepted"].includes(item.status))
+      .reduce((sum, item) => sum + (Number(item.service?.price) || 0), 0);
+
+    res.json({
+      success: true,
+      stats: { ...counts, estimatedBudget },
+      recentBookings: all.slice(0, 4),
+    });
+  })
+);
+
 // ---------- Error handling ----------
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
