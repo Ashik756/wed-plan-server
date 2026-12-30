@@ -445,6 +445,17 @@ const allowedOrigins = clientUrl
   .map((origin) => origin.trim())
   .filter(Boolean);
 
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Referrer-Policy", "no-referrer");
+  next();
+});
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 app.use(
   cors({
     origin(origin, callback) {
