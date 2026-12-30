@@ -760,6 +760,234 @@ app.delete(
   })
 );
 
+// ---------- Bookings ----------
+function normalizeEventDate(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, "Event date is required");
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new HttpError(400, "Please provide a valid event date");
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+app.post(
+  "/api/bookings",
+  requireAuth,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const serviceId = toObjectId(body.serviceId);
+    if (!serviceId) throw new HttpError(400, "A valid service is required");
+
+    const service = await services.findOne({ _id: serviceId });
+    if (!service) throw new HttpError(404, "Service not found");
+    if (service.status !== "approved" || service.isActive === false) {
+      throw new HttpError(400, "This service is not available for booking");
+    }
+    if (service.vendorId === req.user.id) {
+      throw new HttpError(400, "You cannot book your own service");
+    }
+
+    const eventDate = normalizeEventDate(body.eventDate);
+    if (typeof body.eventLocation !== "string" || body.eventLocation.trim().length < 2) {
+      throw new HttpError(400, "Event location is required");
+    }
+    if (body.eventLocation.trim().length > 200) {
+      throw new HttpError(400, "Event location must be 200 characters or fewer");
+    }
+    if (body.message !== undefined && typeof body.message !== "string") {
+      throw new HttpError(400, "Message must be text");
+    }
+    const message = (body.message || "").trim();
+    if (message.length > 2000) throw new HttpError(400, "Message must be 2000 characters or fewer");
+
+    const duplicate = await bookings.findOne({
+      serviceId: serviceId.toString(),
+      eventDate,
+      status: { $in: ["pending", "accepted"] },
+    });
+    if (duplicate) {
+      throw new HttpError(
+        409,
+        "An active booking request already exists for this service on the selected event date"
+      );
+    }
+
+    const now = new Date();
+    const doc = {
+      serviceId: serviceId.toString(),
+      vendorId: service.vendorId,
+      customerId: req.user.id,
+      eventDate,
+      eventLocation: body.eventLocation.trim(),
+      message,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await bookings.insertOne(doc);
+    const [serialized] = await populateBookings([{ ...doc, _id: result.insertedId }]);
+    res.status(201).json({
+      success: true,
+      message: "Booking request submitted successfully",
+      booking: serialized,
+    });
+  })
+);
+
+app.get(
+  "/api/customer/bookings",
+  requireAuth,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const { status = "", search = "" } = req.query;
+    const query = { customerId: req.user.id };
+    if (status && ["pending", "accepted", "rejected", "cancelled"].includes(status)) {
+      query.status = status;
+    }
+    const docs = await bookings.find(query).sort({ createdAt: -1 }).toArray();
+    let items = await populateBookings(docs);
+    const term = String(search).trim().toLowerCase();
+    if (term) {
+      items = items.filter((item) =>
+        [item.service?.serviceName, item.vendor?.name, item.vendor?.contactName, item.eventLocation]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(term))
+      );
+    }
+    const counts = {
+      all: await bookings.countDocuments({ customerId: req.user.id }),
+      pending: await bookings.countDocuments({ customerId: req.user.id, status: "pending" }),
+      accepted: await bookings.countDocuments({ customerId: req.user.id, status: "accepted" }),
+      rejected: await bookings.countDocuments({ customerId: req.user.id, status: "rejected" }),
+      cancelled: await bookings.countDocuments({ customerId: req.user.id, status: "cancelled" }),
+    };
+    res.json({ success: true, items, counts });
+  })
+);
+
+app.get(
+  "/api/customer/bookings/:id",
+  requireAuth,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Booking not found");
+    const booking = await bookings.findOne({ _id });
+    if (!booking) throw new HttpError(404, "Booking not found");
+    if (booking.customerId !== req.user.id) {
+      throw new HttpError(403, "You cannot access another customer's booking");
+    }
+    const [serialized] = await populateBookings([booking]);
+    res.json({ success: true, booking: serialized });
+  })
+);
+
+app.patch(
+  "/api/customer/bookings/:id/cancel",
+  requireAuth,
+  requireRole("customer"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Booking not found");
+    const booking = await bookings.findOne({ _id });
+    if (!booking) throw new HttpError(404, "Booking not found");
+    if (booking.customerId !== req.user.id) {
+      throw new HttpError(403, "You cannot modify another customer's booking");
+    }
+    if (booking.status !== "pending") {
+      throw new HttpError(409, "Only pending booking requests can be cancelled");
+    }
+    await bookings.updateOne(
+      { _id },
+      { $set: { status: "cancelled", updatedAt: new Date() } }
+    );
+    const updated = await bookings.findOne({ _id });
+    const [serialized] = await populateBookings([updated]);
+    res.json({ success: true, message: "Booking request cancelled", booking: serialized });
+  })
+);
+
+app.get(
+  "/api/vendor/bookings",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const { status = "", search = "" } = req.query;
+    const query = { vendorId: req.user.id };
+    if (status && ["pending", "accepted", "rejected", "cancelled"].includes(status)) {
+      query.status = status;
+    }
+    const docs = await bookings.find(query).sort({ createdAt: -1 }).toArray();
+    let items = await populateBookings(docs);
+    const term = String(search).trim().toLowerCase();
+    if (term) {
+      items = items.filter((item) =>
+        [item.customer?.name, item.customer?.email, item.service?.serviceName, item.eventLocation]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(term))
+      );
+    }
+    const counts = {
+      all: await bookings.countDocuments({ vendorId: req.user.id }),
+      pending: await bookings.countDocuments({ vendorId: req.user.id, status: "pending" }),
+      accepted: await bookings.countDocuments({ vendorId: req.user.id, status: "accepted" }),
+      rejected: await bookings.countDocuments({ vendorId: req.user.id, status: "rejected" }),
+      cancelled: await bookings.countDocuments({ vendorId: req.user.id, status: "cancelled" }),
+    };
+    res.json({ success: true, items, counts });
+  })
+);
+
+app.get(
+  "/api/vendor/bookings/:id",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Booking not found");
+    const booking = await bookings.findOne({ _id });
+    if (!booking) throw new HttpError(404, "Booking not found");
+    if (booking.vendorId !== req.user.id) {
+      throw new HttpError(403, "You cannot access another vendor's booking");
+    }
+    const [serialized] = await populateBookings([booking]);
+    res.json({ success: true, booking: serialized });
+  })
+);
+
+app.patch(
+  "/api/vendor/bookings/:id",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Booking not found");
+    const booking = await bookings.findOne({ _id });
+    if (!booking) throw new HttpError(404, "Booking not found");
+    if (booking.vendorId !== req.user.id) {
+      throw new HttpError(403, "You cannot modify another vendor's booking");
+    }
+    const { status } = req.body || {};
+    if (!["accepted", "rejected"].includes(status)) {
+      throw new HttpError(400, "Status must be accepted or rejected");
+    }
+    if (booking.status !== "pending") {
+      throw new HttpError(409, "Only pending booking requests can be processed");
+    }
+    await bookings.updateOne({ _id }, { $set: { status, updatedAt: new Date() } });
+    const updated = await bookings.findOne({ _id });
+    const [serialized] = await populateBookings([updated]);
+    res.json({
+      success: true,
+      message: status === "accepted" ? "Booking request accepted" : "Booking request rejected",
+      booking: serialized,
+    });
+  })
+);
+
 // ---------- Error handling ----------
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
