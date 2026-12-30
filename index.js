@@ -1060,6 +1060,387 @@ app.get(
   })
 );
 
+// ---------- Admin APIs ----------
+app.get(
+  "/api/admin/stats",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const [
+      totalUsers,
+      totalVendors,
+      totalCustomers,
+      totalAdmins,
+      totalServices,
+      pendingServicesCount,
+      totalTransactions,
+      totalBookings,
+      pendingServices,
+      recentTransactions,
+      vendorDocs,
+    ] = await Promise.all([
+      users.countDocuments(),
+      users.countDocuments({ role: "vendor" }),
+      users.countDocuments({ role: "customer" }),
+      users.countDocuments({ role: "admin" }),
+      services.countDocuments(),
+      services.countDocuments({ status: "pending" }),
+      transactions.countDocuments(),
+      bookings.countDocuments(),
+      services.find({ status: "pending" }).sort({ createdAt: -1 }).limit(5).toArray(),
+      transactions.find().sort({ createdAt: -1 }).limit(5).toArray(),
+      users.find({ role: "vendor" }, { projection: { subscriptionPlan: 1, subscriptionExpiresAt: 1 } }).toArray(),
+    ]);
+
+    const servicesVendors = await mapUsersById(pendingServices.map((doc) => doc.vendorId));
+    const txVendors = await mapUsersById(recentTransactions.map((doc) => doc.vendorId));
+    const premiumVendors = vendorDocs.filter(isPremiumUser).length;
+
+    const revenueResult = await transactions
+      .aggregate([
+        { $match: { status: "completed" } },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ])
+      .toArray();
+
+    res.json({
+      success: true,
+      stats: {
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        totalAdmins,
+        totalServices,
+        pendingServices: pendingServicesCount,
+        totalTransactions,
+        totalBookings,
+        totalRevenue: revenueResult[0]?.total || 0,
+      },
+      vendorPlanMix: {
+        free: vendorDocs.length - premiumVendors,
+        premium: premiumVendors,
+        total: vendorDocs.length,
+      },
+      pendingServices: pendingServices.map((doc) =>
+        serializeService(doc, servicesVendors.get(doc.vendorId) || null)
+      ),
+      recentTransactions: recentTransactions.map((tx) => ({
+        id: tx._id.toString(),
+        plan: tx.plan || "premium",
+        amount: tx.amount || 0,
+        currency: tx.currency || "usd",
+        status: tx.status || "pending",
+        createdAt: tx.createdAt || null,
+        vendor: publicVendor(txVendors.get(tx.vendorId) || null),
+      })),
+    });
+  })
+);
+
+app.get(
+  "/api/admin/users",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const page = parsePage(req.query.page, 1);
+    const limit = parseLimit(req.query.limit, 8, 50);
+    const search = String(req.query.search || "").trim();
+    const role = String(req.query.role || "").trim();
+    const query = {};
+    if (["customer", "vendor", "admin"].includes(role)) query.role = role;
+    if (search) {
+      const regex = { $regex: escapeRegex(search), $options: "i" };
+      query.$or = [{ name: regex }, { email: regex }, { businessName: regex }];
+    }
+    const [total, docs, allCounts] = await Promise.all([
+      users.countDocuments(query),
+      users
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      users.aggregate([{ $group: { _id: "$role", count: { $sum: 1 } } }]).toArray(),
+    ]);
+    const counts = { all: 0, vendor: 0, customer: 0, admin: 0 };
+    for (const item of allCounts) {
+      counts[item._id || "customer"] = item.count;
+      counts.all += item.count;
+    }
+    res.json({
+      success: true,
+      items: docs.map(serializeUser),
+      total,
+      page,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      limit,
+      counts,
+    });
+  })
+);
+
+app.get(
+  "/api/admin/users/:id",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "User not found");
+    const user = await users.findOne({ _id });
+    if (!user) throw new HttpError(404, "User not found");
+
+    const userId = user._id.toString();
+    const vendorServices = await services.find({ vendorId: userId }).sort({ createdAt: -1 }).toArray();
+    const bookingsCount =
+      user.role === "vendor"
+        ? await bookings.countDocuments({ vendorId: userId })
+        : await bookings.countDocuments({ customerId: userId });
+    const txDocs = await transactions.find({ vendorId: userId }).sort({ createdAt: -1 }).toArray();
+    const totalVolume = txDocs
+      .filter((tx) => tx.status === "completed")
+      .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+
+    res.json({
+      success: true,
+      user: serializeUser(user),
+      services: vendorServices.map((doc) => serializeService(doc)),
+      transactions: txDocs.slice(0, 5).map((tx) => ({
+        id: tx._id.toString(),
+        plan: tx.plan || "premium",
+        amount: tx.amount || 0,
+        currency: tx.currency || "usd",
+        status: tx.status || "pending",
+        createdAt: tx.createdAt || null,
+      })),
+      stats: {
+        servicesCount: vendorServices.length,
+        bookingsCount,
+        transactionsCount: txDocs.length,
+        totalVolume,
+        totalSpent: totalVolume,
+      },
+    });
+  })
+);
+
+app.patch(
+  "/api/admin/users/:id/block",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "User not found");
+    const { isBlocked } = req.body || {};
+    if (typeof isBlocked !== "boolean") {
+      throw new HttpError(400, "isBlocked must be true or false");
+    }
+    const user = await users.findOne({ _id });
+    if (!user) throw new HttpError(404, "User not found");
+    if (user.role === "admin") {
+      throw new HttpError(400, "Admin accounts cannot be blocked");
+    }
+    await users.updateOne({ _id }, { $set: { isBlocked, updatedAt: new Date() } });
+    const updated = await users.findOne({ _id });
+    res.json({
+      success: true,
+      message: isBlocked ? "User blocked successfully" : "User unblocked successfully",
+      user: serializeUser(updated),
+    });
+  })
+);
+
+app.get(
+  "/api/admin/services",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const page = parsePage(req.query.page, 1);
+    const limit = parseLimit(req.query.limit, 8, 50);
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const status = String(req.query.status || "").trim();
+
+    const allDocs = await services.find().sort({ createdAt: -1 }).toArray();
+    const vendorsMap = await mapUsersById(allDocs.map((doc) => doc.vendorId));
+    const counts = {
+      all: allDocs.length,
+      pending: allDocs.filter((doc) => doc.status === "pending").length,
+      approved: allDocs.filter((doc) => doc.status === "approved").length,
+      rejected: allDocs.filter((doc) => doc.status === "rejected").length,
+    };
+
+    let items = allDocs
+      .filter((doc) => !status || doc.status === status)
+      .map((doc) => serializeService(doc, vendorsMap.get(doc.vendorId) || null));
+    if (search) {
+      items = items.filter((item) =>
+        [item.serviceName, item.vendor?.name, item.vendor?.contactName, item.category]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(search))
+      );
+    }
+
+    const total = items.length;
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, pages);
+    res.json({
+      success: true,
+      items: items.slice((safePage - 1) * limit, safePage * limit),
+      total,
+      page: safePage,
+      pages,
+      limit,
+      counts,
+    });
+  })
+);
+
+app.get(
+  "/api/admin/services/:id",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const service = await services.findOne({ _id });
+    if (!service) throw new HttpError(404, "Service not found");
+    const vendor = await users.findOne({ _id: toObjectId(service.vendorId) });
+    res.json({
+      success: true,
+      service: serializeService(service, vendor),
+      vendor: vendor ? serializeUser(vendor) : null,
+    });
+  })
+);
+
+app.patch(
+  "/api/admin/services/:id/status",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const { status } = req.body || {};
+    if (!["pending", "approved", "rejected"].includes(status)) {
+      throw new HttpError(400, "Status must be pending, approved or rejected");
+    }
+    const service = await services.findOne({ _id });
+    if (!service) throw new HttpError(404, "Service not found");
+
+    const vendor = await users.findOne({ _id: toObjectId(service.vendorId) });
+    if (status === "approved" && service.isActive !== false && vendor && !isPremiumUser(vendor)) {
+      const activeCount = await services.countDocuments({
+        vendorId: service.vendorId,
+        status: "approved",
+        isActive: true,
+        _id: { $ne: service._id },
+      });
+      if (activeCount >= FREE_SERVICE_LIMIT) {
+        throw new HttpError(
+          400,
+          `This vendor's free plan allows a maximum of ${FREE_SERVICE_LIMIT} active services`
+        );
+      }
+    }
+
+    await services.updateOne({ _id }, { $set: { status, updatedAt: new Date() } });
+    const updated = await services.findOne({ _id });
+    res.json({
+      success: true,
+      message:
+        status === "approved"
+          ? "Service approved and published"
+          : status === "rejected"
+            ? "Service rejected"
+            : "Service status updated",
+      service: serializeService(updated, vendor),
+    });
+  })
+);
+
+app.delete(
+  "/api/admin/services/:id",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const result = await services.deleteOne({ _id });
+    if (!result.deletedCount) throw new HttpError(404, "Service not found");
+    res.json({ success: true, message: "Service deleted successfully" });
+  })
+);
+
+app.get(
+  "/api/admin/transactions",
+  requireAuth,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const page = parsePage(req.query.page, 1);
+    const limit = parseLimit(req.query.limit, 8, 50);
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const status = String(req.query.status || "").trim();
+
+    const allDocs = await transactions.find().sort({ createdAt: -1 }).toArray();
+    const vendorsMap = await mapUsersById(allDocs.map((doc) => doc.vendorId));
+    const summary = {
+      totalTransactions: allDocs.length,
+      completedCount: allDocs.filter((tx) => tx.status === "completed").length,
+      completedAmount: allDocs
+        .filter((tx) => tx.status === "completed")
+        .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0),
+      pendingCount: allDocs.filter((tx) => tx.status === "pending").length,
+    };
+
+    let items = allDocs.map((tx) => ({
+      id: tx._id.toString(),
+      code: `TXN-${tx._id.toString().slice(-4).toUpperCase()}`,
+      vendorId: tx.vendorId,
+      plan: tx.plan || "premium",
+      amount: tx.amount || 0,
+      currency: tx.currency || "usd",
+      stripeSessionId: tx.stripeSessionId || null,
+      stripeSubscriptionId: tx.stripeSubscriptionId || null,
+      status: tx.status || "pending",
+      createdAt: tx.createdAt || null,
+      vendor: publicVendor(vendorsMap.get(tx.vendorId) || null),
+    }));
+
+    if (status) items = items.filter((item) => item.status === status);
+    if (search) {
+      items = items.filter((item) =>
+        [
+          item.code,
+          item.id,
+          item.stripeSessionId,
+          item.vendor?.name,
+          item.vendor?.contactName,
+        ]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase().includes(search))
+      );
+    }
+
+    const total = items.length;
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, pages);
+    res.json({
+      success: true,
+      items: items.slice((safePage - 1) * limit, safePage * limit),
+      total,
+      page: safePage,
+      pages,
+      limit,
+      summary,
+      counts: {
+        all: allDocs.length,
+        completed: allDocs.filter((tx) => tx.status === "completed").length,
+        pending: allDocs.filter((tx) => tx.status === "pending").length,
+        failed: allDocs.filter((tx) => tx.status === "failed").length,
+      },
+    });
+  })
+);
+
 // ---------- Error handling ----------
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
