@@ -445,6 +445,321 @@ app.patch(
   })
 );
 
+// ---------- Service validation helpers ----------
+function validateServicePayload(body, { partial = false } = {}) {
+  const has = (key) => body[key] !== undefined;
+  const data = {};
+
+  if (!partial || has("serviceName")) {
+    if (typeof body.serviceName !== "string" || body.serviceName.trim().length < 3) {
+      throw new HttpError(400, "Service name must be at least 3 characters");
+    }
+    if (body.serviceName.trim().length > 120) {
+      throw new HttpError(400, "Service name must be 120 characters or fewer");
+    }
+    data.serviceName = body.serviceName.trim();
+  }
+
+  if (!partial || has("category")) {
+    if (!CATEGORIES.includes(body.category)) {
+      throw new HttpError(400, "Please select a valid service category");
+    }
+    data.category = body.category;
+  }
+
+  if (!partial || has("description")) {
+    if (typeof body.description !== "string" || body.description.trim().length < 10) {
+      throw new HttpError(400, "Description must be at least 10 characters");
+    }
+    if (body.description.trim().length > 3000) {
+      throw new HttpError(400, "Description must be 3000 characters or fewer");
+    }
+    data.description = body.description.trim();
+  }
+
+  if (!partial || has("price")) {
+    const price = Number(body.price);
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new HttpError(400, "Price must be a positive number");
+    }
+    if (price > 10000000) throw new HttpError(400, "Price is too large");
+    data.price = Math.round(price * 100) / 100;
+  }
+
+  if (!partial || has("location")) {
+    if (typeof body.location !== "string" || body.location.trim().length < 2) {
+      throw new HttpError(400, "Location is required");
+    }
+    if (body.location.trim().length > 120) {
+      throw new HttpError(400, "Location must be 120 characters or fewer");
+    }
+    data.location = body.location.trim();
+  }
+
+  if (!partial || has("images")) {
+    if (!Array.isArray(body.images) || body.images.length === 0) {
+      throw new HttpError(400, "At least one service image is required");
+    }
+    if (body.images.length > 6) {
+      throw new HttpError(400, "A service can have at most 6 images");
+    }
+    for (const image of body.images) {
+      if (typeof image !== "string" || !/^https?:\/\//i.test(image)) {
+        throw new HttpError(400, "Service images must be valid URLs");
+      }
+    }
+    data.images = body.images;
+  }
+
+  if (partial && has("isActive")) {
+    if (typeof body.isActive !== "boolean") {
+      throw new HttpError(400, "Availability must be true or false");
+    }
+    data.isActive = body.isActive;
+  }
+
+  return data;
+}
+
+async function countActiveVendorServices(vendorId, excludeId = null) {
+  const query = {
+    vendorId,
+    status: { $in: ["pending", "approved"] },
+    isActive: true,
+  };
+  if (excludeId) query._id = { $ne: excludeId };
+  return services.countDocuments(query);
+}
+
+async function fetchPublicServices(filters = {}) {
+  const { search = "", category = "", location = "", sort = "featured" } = filters;
+  const query = { status: "approved", isActive: true };
+  if (category) query.category = category;
+  if (location) query.location = { $regex: escapeRegex(location.trim()), $options: "i" };
+
+  const docs = await services.find(query).toArray();
+  const vendorsMap = await mapUsersById(docs.map((doc) => doc.vendorId));
+  let items = docs.map((doc) => serializeService(doc, vendorsMap.get(doc.vendorId) || null));
+
+  const term = search.trim().toLowerCase();
+  if (term) {
+    items = items.filter((item) =>
+      [item.serviceName, item.category, item.location, item.vendor?.name, item.vendor?.contactName]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(term))
+    );
+  }
+
+  const time = (value) => (value ? new Date(value).getTime() : 0);
+  const premiumRank = (item) => (item.vendor?.isPremium ? 1 : 0);
+  if (sort === "price_asc") {
+    items.sort((a, b) => a.price - b.price);
+  } else if (sort === "price_desc") {
+    items.sort((a, b) => b.price - a.price);
+  } else if (sort === "newest") {
+    items.sort((a, b) => time(b.createdAt) - time(a.createdAt));
+  } else if (sort === "name") {
+    items.sort((a, b) => a.serviceName.localeCompare(b.serviceName));
+  } else {
+    items.sort(
+      (a, b) =>
+        premiumRank(b) - premiumRank(a) ||
+        time(b.createdAt) - time(a.createdAt) ||
+        a.serviceName.localeCompare(b.serviceName)
+    );
+  }
+
+  return items;
+}
+
+// ---------- Public services ----------
+app.get(
+  "/api/services",
+  asyncHandler(async (req, res) => {
+    const { search = "", category = "", location = "", sort = "featured" } = req.query;
+    const page = parsePage(req.query.page, 1);
+    const limit = parseLimit(req.query.limit, 6, 24);
+    const all = await fetchPublicServices({ search, category, location, sort });
+    const total = all.length;
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, pages);
+    const items = all.slice((safePage - 1) * limit, safePage * limit);
+    res.json({ success: true, items, total, page: safePage, pages, limit });
+  })
+);
+
+app.get(
+  "/api/services/featured",
+  asyncHandler(async (req, res) => {
+    const limit = parseLimit(req.query.limit, 6, 12);
+    const all = await fetchPublicServices({ sort: "featured" });
+    res.json({ success: true, items: all.slice(0, limit) });
+  })
+);
+
+app.get(
+  "/api/services/meta",
+  asyncHandler(async (req, res) => {
+    const docs = await services
+      .find({ status: "approved", isActive: true }, { projection: { category: 1, location: 1 } })
+      .toArray();
+    const counts = new Map(CATEGORIES.map((name) => [name, 0]));
+    const locations = new Set();
+    for (const doc of docs) {
+      if (counts.has(doc.category)) counts.set(doc.category, counts.get(doc.category) + 1);
+      if (doc.location) locations.add(doc.location);
+    }
+    res.json({
+      success: true,
+      categories: CATEGORIES.map((name) => ({ name, count: counts.get(name) || 0 })),
+      locations: [...locations].sort((a, b) => a.localeCompare(b)),
+      total: docs.length,
+    });
+  })
+);
+
+app.get(
+  "/api/services/:id",
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const service = await services.findOne({ _id, status: "approved", isActive: true });
+    if (!service) throw new HttpError(404, "Service not found or not available for booking");
+    const vendor = await users.findOne({ _id: toObjectId(service.vendorId) });
+    res.json({ success: true, service: serializeService(service, vendor) });
+  })
+);
+
+// ---------- Vendor services ----------
+app.get(
+  "/api/vendor/services",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const docs = await services.find({ vendorId: req.user.id }).sort({ createdAt: -1 }).toArray();
+    const counts = {
+      all: docs.length,
+      approved: docs.filter((doc) => doc.status === "approved").length,
+      pending: docs.filter((doc) => doc.status === "pending").length,
+      rejected: docs.filter((doc) => doc.status === "rejected").length,
+    };
+    res.json({
+      success: true,
+      items: docs.map((doc) => serializeService(doc)),
+      counts,
+      isPremium: isPremiumUser(req.user),
+      activeLimit: isPremiumUser(req.user) ? null : FREE_SERVICE_LIMIT,
+      activeCount: docs.filter(
+        (doc) => doc.isActive !== false && ["pending", "approved"].includes(doc.status)
+      ).length,
+    });
+  })
+);
+
+app.get(
+  "/api/vendor/services/:id",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const service = await services.findOne({ _id, vendorId: req.user.id });
+    if (!service) throw new HttpError(404, "Service not found");
+    res.json({ success: true, service: serializeService(service) });
+  })
+);
+
+app.post(
+  "/api/vendor/services",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const data = validateServicePayload(req.body || {});
+    if (!isPremiumUser(req.user)) {
+      const activeCount = await countActiveVendorServices(req.user.id);
+      if (activeCount >= FREE_SERVICE_LIMIT) {
+        throw new HttpError(
+          403,
+          `Free plan is limited to ${FREE_SERVICE_LIMIT} active services. Upgrade to Premium to publish more.`
+        );
+      }
+    }
+
+    const now = new Date();
+    const doc = {
+      vendorId: req.user.id,
+      ...data,
+      status: "pending",
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await services.insertOne(doc);
+    res.status(201).json({
+      success: true,
+      message: "Service submitted for admin approval",
+      service: serializeService({ ...doc, _id: result.insertedId }),
+    });
+  })
+);
+
+app.patch(
+  "/api/vendor/services/:id",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const existing = await services.findOne({ _id, vendorId: req.user.id });
+    if (!existing) throw new HttpError(404, "Service not found");
+
+    const body = req.body || {};
+    const data = validateServicePayload(body, { partial: true });
+    if (Object.keys(data).length === 0) {
+      throw new HttpError(400, "No valid service fields were provided");
+    }
+
+    if (data.isActive === true && !isPremiumUser(req.user)) {
+      const activeCount = await countActiveVendorServices(req.user.id, _id);
+      if (activeCount >= FREE_SERVICE_LIMIT) {
+        throw new HttpError(
+          403,
+          `Free plan is limited to ${FREE_SERVICE_LIMIT} active services. Upgrade to Premium to publish more.`
+        );
+      }
+    }
+
+    const contentChanged = ["serviceName", "category", "description", "price", "location", "images"].some(
+      (key) => data[key] !== undefined
+    );
+    if (existing.status === "rejected" && contentChanged) {
+      data.status = "pending";
+    }
+    data.updatedAt = new Date();
+
+    await services.updateOne({ _id, vendorId: req.user.id }, { $set: data });
+    const updated = await services.findOne({ _id });
+    res.json({
+      success: true,
+      message: data.status === "pending" ? "Service resubmitted for approval" : "Service updated successfully",
+      service: serializeService(updated),
+    });
+  })
+);
+
+app.delete(
+  "/api/vendor/services/:id",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const _id = toObjectId(req.params.id);
+    if (!_id) throw new HttpError(404, "Service not found");
+    const result = await services.deleteOne({ _id, vendorId: req.user.id });
+    if (!result.deletedCount) throw new HttpError(404, "Service not found");
+    res.json({ success: true, message: "Service deleted successfully" });
+  })
+);
+
 // ---------- Error handling ----------
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
