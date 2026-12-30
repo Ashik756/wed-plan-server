@@ -83,6 +83,7 @@ function serializeUser(user) {
   return {
     id: user._id.toString(),
     name: user.name || "",
+    contactName: user.name || "",
     email: user.email || "",
     image: user.image || null,
     role: user.role || "customer",
@@ -907,7 +908,22 @@ app.patch(
       throw new HttpError(400, "No valid service fields were provided");
     }
 
-    if (data.isActive === true && !isPremiumUser(req.user)) {
+    const contentChanged = ["serviceName", "category", "description", "price", "location", "images"].some(
+      (key) => data[key] !== undefined
+    );
+    if (existing.status === "rejected" && contentChanged) {
+      data.status = "pending";
+    }
+
+    // Only enforce the free-plan slot limit when a service newly starts counting
+    // toward it (reactivation or resubmitting a rejected listing), not when an
+    // already-counted listing is edited after a plan downgrade.
+    const wasCounting =
+      existing.isActive !== false && ["pending", "approved"].includes(existing.status);
+    const nextIsActive = data.isActive !== undefined ? data.isActive : existing.isActive !== false;
+    const nextStatus = data.status || existing.status;
+    const willCount = nextIsActive && ["pending", "approved"].includes(nextStatus);
+    if (willCount && !wasCounting && !isPremiumUser(req.user)) {
       const activeCount = await countActiveVendorServices(req.user.id, _id);
       if (activeCount >= FREE_SERVICE_LIMIT) {
         throw new HttpError(
@@ -917,12 +933,6 @@ app.patch(
       }
     }
 
-    const contentChanged = ["serviceName", "category", "description", "price", "location", "images"].some(
-      (key) => data[key] !== undefined
-    );
-    if (existing.status === "rejected" && contentChanged) {
-      data.status = "pending";
-    }
     data.updatedAt = new Date();
 
     await services.updateOne({ _id, vendorId: req.user.id }, { $set: data });
@@ -1645,7 +1655,7 @@ app.post(
     const baseClientUrl = clientUrl.replace(/\/$/, "");
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
-      payment_method_types: ["card"],
+      allowed_payment_method_types: ["card"],
       line_items: [
         {
           price_data: {
