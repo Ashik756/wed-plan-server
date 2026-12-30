@@ -3,6 +3,7 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId, ServerApiVersion } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -37,6 +38,15 @@ class HttpError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+let stripeInstance = null;
+function getStripe() {
+  if (!process.env.STRIPE_SECRET_KEY) {
+    throw new HttpError(503, "Stripe is not configured on the server");
+  }
+  if (!stripeInstance) stripeInstance = new Stripe(process.env.STRIPE_SECRET_KEY);
+  return stripeInstance;
 }
 
 const asyncHandler = (fn) => (req, res, next) =>
@@ -261,7 +271,173 @@ function requireRole(...roles) {
 }
 
 // ---------- Stripe webhook (raw body, registered before express.json) ----------
-// (Stripe routes are added below with the rest of the API.)
+app.post(
+  "/api/webhooks/stripe",
+  express.raw({ type: "application/json" }),
+  asyncHandler(async (req, res) => {
+    const stripe = getStripe();
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!webhookSecret) throw new HttpError(503, "Stripe webhook is not configured");
+    const signature = req.headers["stripe-signature"];
+    if (!signature) throw new HttpError(400, "Missing Stripe signature");
+
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+    } catch (error) {
+      throw new HttpError(400, `Webhook signature verification failed: ${error.message}`);
+    }
+
+    const subscriptionPeriodEnd = (subscription) => {
+      const fromSub = subscription?.current_period_end;
+      const fromItem = subscription?.items?.data?.[0]?.current_period_end;
+      const seconds = fromSub ?? fromItem;
+      if (seconds) return new Date(seconds * 1000);
+      return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    };
+
+    if (event.type === "checkout.session.completed") {
+      const session = event.data.object;
+      if (session.mode === "subscription" && session.payment_status === "paid") {
+        const vendorId =
+          session.metadata?.vendorId || session.client_reference_id || null;
+        if (vendorId) {
+          const subscriptionId =
+            typeof session.subscription === "string"
+              ? session.subscription
+              : session.subscription?.id || null;
+          let subscription = null;
+          if (subscriptionId) {
+            try {
+              subscription = await stripe.subscriptions.retrieve(subscriptionId);
+            } catch (error) {
+              console.error("Could not retrieve Stripe subscription", error.message);
+            }
+          }
+          const periodEnd = subscriptionPeriodEnd(subscription);
+          const vendorObjectId = toObjectId(vendorId);
+          if (vendorObjectId) {
+            await users.updateOne(
+              { _id: vendorObjectId },
+              {
+                $set: {
+                  subscriptionPlan: "premium",
+                  subscriptionExpiresAt: periodEnd,
+                  updatedAt: new Date(),
+                },
+              }
+            );
+          }
+          await transactions.updateOne(
+            { stripeSessionId: session.id },
+            {
+              $set: {
+                vendorId,
+                plan: "premium",
+                amount: (session.amount_total ?? PREMIUM_PRICE * 100) / 100,
+                currency: session.currency || "usd",
+                stripeSubscriptionId: subscriptionId,
+                status: "completed",
+                updatedAt: new Date(),
+              },
+              $setOnInsert: {
+                createdAt: new Date(),
+              },
+            },
+            { upsert: true }
+          );
+        }
+      }
+    } else if (event.type === "invoice.paid") {
+      const invoice = event.data.object;
+      const subscriptionId =
+        typeof invoice.subscription === "string"
+          ? invoice.subscription
+          : invoice.parent?.subscription_details?.subscription || null;
+      if (subscriptionId) {
+        const tx = await transactions.findOne({
+          stripeSubscriptionId: subscriptionId,
+          status: "completed",
+        });
+        const vendorId = tx?.vendorId || null;
+        let subscription = null;
+        try {
+          subscription = await stripe.subscriptions.retrieve(subscriptionId);
+        } catch (error) {
+          console.error("Could not retrieve Stripe subscription", error.message);
+        }
+        const vendorObjectId = vendorId ? toObjectId(vendorId) : null;
+        if (vendorObjectId) {
+          const periodEnd = subscriptionPeriodEnd(subscription);
+          await users.updateOne(
+            { _id: vendorObjectId },
+            {
+              $set: {
+                subscriptionPlan: "premium",
+                subscriptionExpiresAt: periodEnd,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+      }
+    } else if (event.type === "customer.subscription.deleted") {
+      const subscription = event.data.object;
+      let vendorId = subscription.metadata?.vendorId || null;
+      if (!vendorId) {
+        const tx = await transactions.findOne({
+          stripeSubscriptionId: subscription.id,
+          status: "completed",
+        });
+        vendorId = tx?.vendorId || null;
+      }
+      if (vendorId) {
+        const vendorObjectId = toObjectId(vendorId);
+        if (vendorObjectId) {
+          await users.updateOne(
+            { _id: vendorObjectId },
+            {
+              $set: {
+                subscriptionPlan: "free",
+                subscriptionExpiresAt: null,
+                updatedAt: new Date(),
+              },
+            }
+          );
+        }
+      }
+    } else if (event.type === "checkout.session.expired") {
+      const session = event.data.object;
+      await transactions.updateOne(
+        { stripeSessionId: session.id, status: "pending" },
+        { $set: { status: "failed", updatedAt: new Date() } }
+      );
+    } else if (event.type === "invoice.payment_failed") {
+      const invoice = event.data.object;
+      const subscriptionId =
+        typeof invoice.subscription === "string"
+          ? invoice.subscription
+          : invoice.parent?.subscription_details?.subscription || null;
+      if (subscriptionId) {
+        const tx = await transactions.findOne({
+          stripeSubscriptionId: subscriptionId,
+          status: "completed",
+        });
+        const vendorId = tx?.vendorId;
+        const vendorObjectId = vendorId ? toObjectId(vendorId) : null;
+        if (vendorObjectId) {
+          // Keep access until the paid period expires; lazy expiry in requireAuth handles it.
+          await users.updateOne(
+            { _id: vendorObjectId },
+            { $set: { updatedAt: new Date() } }
+          );
+        }
+      }
+    }
+
+    res.json({ received: true });
+  })
+);
 
 // ---------- Middleware ----------
 const allowedOrigins = clientUrl
@@ -1437,6 +1613,117 @@ app.get(
         pending: allDocs.filter((tx) => tx.status === "pending").length,
         failed: allDocs.filter((tx) => tx.status === "failed").length,
       },
+    });
+  })
+);
+
+// ---------- Premium subscription (Stripe Checkout) ----------
+app.post(
+  "/api/subscription/checkout",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    if (isPremiumUser(req.user)) {
+      throw new HttpError(400, "You already have an active Premium subscription");
+    }
+    const stripe = getStripe();
+    if (!process.env.STRIPE_WEBHOOK_SECRET) {
+      throw new HttpError(503, "Stripe webhook is not configured on the server");
+    }
+    const baseClientUrl = clientUrl.replace(/\/$/, "");
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      payment_method_types: ["card"],
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: { name: "WedPlan Premium Vendor" },
+            unit_amount: PREMIUM_PRICE * 100,
+            recurring: { interval: "month" },
+          },
+          quantity: 1,
+        },
+      ],
+      customer_email: req.user.email,
+      client_reference_id: req.user.id,
+      metadata: { vendorId: req.user.id, plan: "premium" },
+      subscription_data: {
+        metadata: { vendorId: req.user.id, plan: "premium" },
+      },
+      success_url: `${baseClientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${baseClientUrl}/payment/cancel`,
+    });
+
+    const now = new Date();
+    await transactions.insertOne({
+      vendorId: req.user.id,
+      plan: "premium",
+      amount: PREMIUM_PRICE,
+      currency: "usd",
+      stripeSessionId: session.id,
+      stripeSubscriptionId:
+        typeof session.subscription === "string"
+          ? session.subscription
+          : session.subscription?.id || null,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    res.status(201).json({ success: true, url: session.url, sessionId: session.id });
+  })
+);
+
+app.get(
+  "/api/subscription/session-status",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    const sessionId = String(req.query.sessionId || "").trim();
+    if (!sessionId) throw new HttpError(400, "sessionId is required");
+    const transaction = await transactions.findOne({
+      stripeSessionId: sessionId,
+      vendorId: req.user.id,
+    });
+    if (!transaction) throw new HttpError(404, "Transaction not found");
+    res.json({
+      success: true,
+      status: transaction.status,
+      plan: isPremiumUser(req.user) ? "premium" : "free",
+      subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
+      transaction: {
+        id: transaction._id.toString(),
+        plan: transaction.plan,
+        amount: transaction.amount,
+        currency: transaction.currency,
+        status: transaction.status,
+        createdAt: transaction.createdAt || null,
+      },
+    });
+  })
+);
+
+app.post(
+  "/api/subscription/cancel",
+  requireAuth,
+  requireRole("vendor"),
+  asyncHandler(async (req, res) => {
+    if (!isPremiumUser(req.user)) {
+      throw new HttpError(400, "You do not have an active Premium subscription");
+    }
+    const transaction = await transactions.findOne(
+      { vendorId: req.user.id, status: "completed", stripeSubscriptionId: { $ne: null } },
+      { sort: { createdAt: -1 } }
+    );
+    if (!transaction?.stripeSubscriptionId) {
+      throw new HttpError(404, "No active Stripe subscription was found");
+    }
+    const stripe = getStripe();
+    await stripe.subscriptions.cancel(transaction.stripeSubscriptionId);
+    res.json({
+      success: true,
+      message: "Subscription cancellation requested. Premium access will be removed once confirmed.",
     });
   })
 );
