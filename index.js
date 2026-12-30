@@ -1,10 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient, ServerApiVersion } from "mongodb";
+import { MongoClient, ObjectId, ServerApiVersion } from "mongodb";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
 const port = process.env.PORT || 5000;
+const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+const authUrl = (process.env.BETTER_AUTH_URL || "http://localhost:3000").replace(/\/$/, "");
 
 // ---------- Database ----------
 const client = new MongoClient(process.env.MONGODB_URI, {
@@ -16,28 +19,447 @@ const services = db.collection("services");
 const bookings = db.collection("bookings");
 const transactions = db.collection("transactions");
 
-// ---------- Middleware ----------
-app.use(cors({ origin: process.env.CLIENT_URL, credentials: true }));
-app.use(express.json());
+// ---------- Constants ----------
+const CATEGORIES = [
+  "Photography & Videography",
+  "Wedding Venues",
+  "Decoration & Florist",
+  "Catering Services",
+  "Makeup & Styling",
+  "Wedding Fashion",
+];
+const PREMIUM_PRICE = 49;
+const FREE_SERVICE_LIMIT = 3;
 
-// ---------- Routes ----------
+// ---------- Helpers ----------
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+
+function toObjectId(id) {
+  if (typeof id !== "string" || !ObjectId.isValid(id)) return null;
+  return new ObjectId(id);
+}
+
+function escapeRegex(value = "") {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parsePage(value, fallback = 1) {
+  const page = Number.parseInt(value, 10);
+  return Number.isFinite(page) && page > 0 ? page : fallback;
+}
+
+function parseLimit(value, fallback = 10, max = 50) {
+  const limit = Number.parseInt(value, 10);
+  if (!Number.isFinite(limit) || limit < 1) return fallback;
+  return Math.min(limit, max);
+}
+
+function isPremiumUser(user) {
+  if (!user || user.subscriptionPlan !== "premium") return false;
+  if (!user.subscriptionExpiresAt) return true;
+  return new Date(user.subscriptionExpiresAt).getTime() > Date.now();
+}
+
+function serializeUser(user) {
+  if (!user) return null;
+  return {
+    id: user._id.toString(),
+    name: user.name || "",
+    email: user.email || "",
+    image: user.image || null,
+    role: user.role || "customer",
+    isBlocked: Boolean(user.isBlocked),
+    businessName: user.businessName || "",
+    location: user.location || "",
+    bio: user.bio || "",
+    phone: user.phone || "",
+    partnerName: user.partnerName || "",
+    weddingDate: user.weddingDate || "",
+    weddingLocation: user.weddingLocation || "",
+    notifyEmail: user.notifyEmail !== false,
+    notifyReminders: user.notifyReminders !== false,
+    subscriptionPlan: isPremiumUser(user) ? "premium" : "free",
+    subscriptionExpiresAt: user.subscriptionExpiresAt || null,
+    createdAt: user.createdAt || null,
+  };
+}
+
+function publicVendor(user) {
+  if (!user) return null;
+  const premium = isPremiumUser(user);
+  return {
+    id: user._id.toString(),
+    name: user.businessName || user.name || "WedPlan Vendor",
+    contactName: user.name || "",
+    businessName: user.businessName || "",
+    image: user.image || null,
+    location: user.location || "",
+    subscriptionPlan: premium ? "premium" : "free",
+    isPremium: premium,
+    memberSince: user.createdAt || null,
+  };
+}
+
+function serializeService(service, vendor = null) {
+  return {
+    id: service._id.toString(),
+    vendorId: service.vendorId,
+    serviceName: service.serviceName,
+    category: service.category,
+    description: service.description,
+    price: service.price,
+    location: service.location,
+    images: service.images || [],
+    status: service.status || "pending",
+    isActive: service.isActive !== false,
+    createdAt: service.createdAt || null,
+    updatedAt: service.updatedAt || null,
+    vendor: vendor ? publicVendor(vendor) : undefined,
+  };
+}
+
+async function mapUsersById(ids) {
+  const uniqueIds = [...new Set(ids.filter(Boolean))];
+  const objectIds = uniqueIds.map(toObjectId).filter(Boolean);
+  if (!objectIds.length) return new Map();
+  const docs = await users.find({ _id: { $in: objectIds } }).toArray();
+  return new Map(docs.map((doc) => [doc._id.toString(), doc]));
+}
+
+async function mapServicesById(ids) {
+  const uniqueIds = [...new Set(ids.filter(Boolean))];
+  const objectIds = uniqueIds.map(toObjectId).filter(Boolean);
+  if (!objectIds.length) return new Map();
+  const docs = await services.find({ _id: { $in: objectIds } }).toArray();
+  return new Map(docs.map((doc) => [doc._id.toString(), doc]));
+}
+
+function serializeBooking(booking, { service, vendor, customer }) {
+  return {
+    id: booking._id.toString(),
+    code: `WP-${booking._id.toString().slice(-4).toUpperCase()}`,
+    serviceId: booking.serviceId,
+    vendorId: booking.vendorId,
+    customerId: booking.customerId,
+    eventDate: booking.eventDate,
+    eventLocation: booking.eventLocation,
+    message: booking.message || "",
+    status: booking.status || "pending",
+    createdAt: booking.createdAt || null,
+    updatedAt: booking.updatedAt || null,
+    service: service
+      ? {
+          id: service._id.toString(),
+          serviceName: service.serviceName,
+          category: service.category,
+          price: service.price,
+          location: service.location,
+          images: service.images || [],
+          status: service.status || "approved",
+        }
+      : {
+          id: booking.serviceId,
+          serviceName: "Service no longer available",
+          category: "",
+          price: null,
+          location: "",
+          images: [],
+          status: "unavailable",
+        },
+    vendor: publicVendor(vendor),
+    customer: customer
+      ? {
+          id: customer._id.toString(),
+          name: customer.name || "",
+          email: customer.email || "",
+          image: customer.image || null,
+          createdAt: customer.createdAt || null,
+        }
+      : null,
+  };
+}
+
+async function populateBookings(docs) {
+  const usersMap = await mapUsersById([
+    ...docs.map((b) => b.vendorId),
+    ...docs.map((b) => b.customerId),
+  ]);
+  const servicesMap = await mapServicesById(docs.map((b) => b.serviceId));
+  return docs.map((booking) =>
+    serializeBooking(booking, {
+      service: servicesMap.get(booking.serviceId) || null,
+      vendor: usersMap.get(booking.vendorId) || null,
+      customer: usersMap.get(booking.customerId) || null,
+    })
+  );
+}
+
+// ---------- JWT verification (Better Auth JWKS) ----------
+const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
+
+async function verifyJwt(token) {
+  const { payload } = await jwtVerify(token, jwks);
+  return payload;
+}
+
+const requireAuth = asyncHandler(async (req, res, next) => {
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) {
+    throw new HttpError(401, "Authentication required");
+  }
+  const token = header.slice(7).trim();
+  if (!token) throw new HttpError(401, "Authentication required");
+
+  let payload;
+  try {
+    payload = await verifyJwt(token);
+  } catch {
+    throw new HttpError(401, "Invalid or expired token");
+  }
+
+  const userId = payload.id || payload.sub;
+  const _id = toObjectId(userId);
+  if (!_id) throw new HttpError(401, "Invalid token payload");
+
+  let user = await users.findOne({ _id });
+  if (!user) throw new HttpError(401, "Account not found");
+  if (user.isBlocked) throw new HttpError(403, "Your account has been blocked");
+
+  // Lazily expire a premium subscription past its renewal date.
+  if (
+    user.subscriptionPlan === "premium" &&
+    user.subscriptionExpiresAt &&
+    new Date(user.subscriptionExpiresAt).getTime() <= Date.now()
+  ) {
+    await users.updateOne(
+      { _id: user._id },
+      { $set: { subscriptionPlan: "free", subscriptionExpiresAt: null, updatedAt: new Date() } }
+    );
+    user = { ...user, subscriptionPlan: "free", subscriptionExpiresAt: null };
+  }
+
+  req.user = { ...user, id: user._id.toString(), role: user.role || "customer" };
+  next();
+});
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!req.user) return next(new HttpError(401, "Authentication required"));
+    if (!roles.includes(req.user.role)) {
+      return next(new HttpError(403, "You do not have permission to perform this action"));
+    }
+    next();
+  };
+}
+
+// ---------- Stripe webhook (raw body, registered before express.json) ----------
+// (Stripe routes are added below with the rest of the API.)
+
+// ---------- Middleware ----------
+const allowedOrigins = clientUrl
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(new HttpError(403, "Origin not allowed by CORS"));
+    },
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: "12mb" }));
+
+// ---------- Base routes ----------
 app.get("/", (req, res) => {
   res.send("WedPlan server is running");
 });
 
-app.get("/health", async (req, res) => {
-  await db.command({ ping: 1 });
-  res.json({ success: true, message: "MongoDB connected" });
-});
+app.get(
+  "/health",
+  asyncHandler(async (req, res) => {
+    await db.command({ ping: 1 });
+    res.json({ success: true, message: "MongoDB connected" });
+  })
+);
 
-// নতুন route গুলো এখানে যোগ হবে
+// ---------- Upload (ImgBB) ----------
+app.post(
+  "/api/upload",
+  asyncHandler(async (req, res) => {
+    const apiKey = process.env.IMGBB_API_KEY;
+    if (!apiKey) throw new HttpError(503, "Image upload service is not configured");
 
-// ---------- Errors (সবসময় সবার নিচে থাকবে) ----------
+    const { image, filename } = req.body || {};
+    if (typeof image !== "string" || !image.trim()) {
+      throw new HttpError(400, "Image data is required");
+    }
+
+    const base64 = image.includes(",") ? image.slice(image.indexOf(",") + 1) : image;
+    const buffer = Buffer.from(base64, "base64");
+    if (!buffer.length) throw new HttpError(400, "Invalid image data");
+    if (buffer.length > 5 * 1024 * 1024) {
+      throw new HttpError(400, "Image must be 5MB or smaller");
+    }
+
+    const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng =
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isWebp =
+      buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buffer.subarray(8, 12).toString("ascii") === "WEBP";
+    if (!isJpeg && !isPng && !isWebp) {
+      throw new HttpError(400, "Only JPG, PNG or WEBP images are allowed");
+    }
+
+    const form = new FormData();
+    form.append("image", base64);
+    if (filename) form.append("name", String(filename).replace(/\.[^.]+$/, "").slice(0, 50) || "wedplan");
+
+    let response;
+    try {
+      response = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
+        method: "POST",
+        body: form,
+      });
+    } catch {
+      throw new HttpError(502, "Could not reach the image upload service");
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      throw new HttpError(502, "Unexpected response from image upload service");
+    }
+
+    if (!response.ok || !data?.success) {
+      throw new HttpError(502, data?.error?.message || "Image upload failed");
+    }
+
+    res.status(201).json({
+      success: true,
+      url: data.data.url,
+      displayUrl: data.data.display_url || data.data.url,
+      thumbUrl: data.data.thumb?.url || data.data.url,
+      deleteUrl: data.data.delete_url || null,
+    });
+  })
+);
+
+// ---------- Current user & profile ----------
+app.get(
+  "/api/auth/me",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json({ success: true, user: serializeUser(req.user) });
+  })
+);
+
+app.patch(
+  "/api/users/profile",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+
+    const forbidden = ["role", "subscriptionPlan", "subscriptionExpiresAt", "isBlocked", "email"];
+    for (const key of forbidden) {
+      if (body[key] !== undefined) {
+        throw new HttpError(403, `${key} cannot be changed through profile settings`);
+      }
+    }
+
+    const editable = [
+      "name",
+      "image",
+      "phone",
+      "location",
+      "bio",
+      "partnerName",
+      "weddingDate",
+      "weddingLocation",
+      "notifyEmail",
+      "notifyReminders",
+    ];
+    if (req.user.role === "vendor") editable.push("businessName");
+
+    const update = {};
+    for (const key of editable) {
+      if (body[key] !== undefined) update[key] = body[key];
+    }
+
+    if (Object.keys(update).length === 0) {
+      throw new HttpError(400, "No valid profile fields were provided");
+    }
+
+    if (update.name !== undefined) {
+      if (typeof update.name !== "string" || update.name.trim().length < 2) {
+        throw new HttpError(400, "Name must be at least 2 characters");
+      }
+      update.name = update.name.trim();
+    }
+    if (update.businessName !== undefined) {
+      if (typeof update.businessName !== "string") {
+        throw new HttpError(400, "Business name must be text");
+      }
+      update.businessName = update.businessName.trim();
+    }
+    if (update.bio !== undefined) {
+      if (typeof update.bio !== "string") throw new HttpError(400, "Bio must be text");
+      if (update.bio.length > 1500) throw new HttpError(400, "Bio is too long");
+      update.bio = update.bio.trim();
+    }
+    if (update.phone !== undefined) {
+      if (typeof update.phone !== "string") throw new HttpError(400, "Phone must be text");
+      update.phone = update.phone.trim();
+    }
+    if (update.image !== undefined) {
+      if (update.image !== null && typeof update.image !== "string") {
+        throw new HttpError(400, "Profile image must be a URL");
+      }
+      if (typeof update.image === "string" && update.image && !/^https?:\/\//i.test(update.image)) {
+        throw new HttpError(400, "Profile image must be a valid URL");
+      }
+    }
+    if (update.notifyEmail !== undefined && typeof update.notifyEmail !== "boolean") {
+      throw new HttpError(400, "notifyEmail must be true or false");
+    }
+    if (update.notifyReminders !== undefined && typeof update.notifyReminders !== "boolean") {
+      throw new HttpError(400, "notifyReminders must be true or false");
+    }
+
+    update.updatedAt = new Date();
+    await users.updateOne({ _id: req.user._id }, { $set: update });
+    const updated = await users.findOne({ _id: req.user._id });
+    res.json({ success: true, user: serializeUser(updated) });
+  })
+);
+
+// ---------- Error handling ----------
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
 });
 
 app.use((error, req, res, next) => {
+  if (error instanceof HttpError) {
+    return res.status(error.status).json({ success: false, message: error.message });
+  }
+  if (error?.type === "entity.parse.failed") {
+    return res.status(400).json({ success: false, message: "Invalid JSON body" });
+  }
+  if (error?.type === "entity.too.large") {
+    return res.status(413).json({ success: false, message: "Request body is too large" });
+  }
   console.error(error);
   res.status(500).json({ success: false, message: "Something went wrong" });
 });
