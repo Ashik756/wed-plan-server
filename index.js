@@ -483,6 +483,7 @@ app.get(
 // ---------- Upload (ImgBB) ----------
 app.post(
   "/api/upload",
+  requireAuth,
   asyncHandler(async (req, res) => {
     const apiKey = process.env.IMGBB_API_KEY;
     if (!apiKey) throw new HttpError(503, "Image upload service is not configured");
