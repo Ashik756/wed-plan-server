@@ -7,7 +7,11 @@ import Stripe from 'stripe';
 
 const app = express();
 const port = process.env.PORT || 5000;
-const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').split(',')[0].trim().replace(/\/$/, '');
+const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:3000')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+const clientUrl = allowedOrigins[0] || 'http://localhost:3000';
 const authUrl = (process.env.BETTER_AUTH_URL || 'http://localhost:3000').replace(/\/$/, '');
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 const PREMIUM_PRICE = 49;
@@ -41,7 +45,25 @@ const bookings = database.collection('bookings');
 const transactions = database.collection('transactions');
 
 // middleware
-app.use(cors());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    next();
+});
+app.use(cors({
+    origin(origin, callback) {
+        if (!origin) return callback(null, true);
+        const normalized = origin.replace(/\/$/, '');
+        if (allowedOrigins.includes(normalized)) return callback(null, true);
+        const error = new Error('Origin not allowed by CORS');
+        error.status = 403;
+        return callback(error);
+    },
+    credentials: true,
+}));
 
 // payment apis (webhook needs raw body, so it stays before express.json)
 app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), async (req, res) => {
@@ -105,17 +127,45 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
     }
 
     if (event.type === 'invoice.paid') {
-        const subscriptionId = typeof obj.subscription === 'string' ? obj.subscription : obj.parent?.subscription_details?.subscription || null;
+        const subscriptionId = typeof obj.subscription === 'string'
+            ? obj.subscription
+            : obj.parent?.subscription_details?.subscription || null;
         const transaction = subscriptionId
             ? await transactions.findOne({ stripeSubscriptionId: subscriptionId, status: 'completed' })
             : null;
+        const subscription = subscriptionId ? await getSubscription(subscriptionId) : null;
+        const vendorId = transaction?.vendorId
+            || obj.parent?.subscription_details?.metadata?.vendorId
+            || subscription?.metadata?.vendorId
+            || obj.metadata?.vendorId;
 
-        if (uid(transaction?.vendorId)) {
-            const subscription = await getSubscription(subscriptionId);
+        if (uid(vendorId)) {
             await users.updateOne(
-                { _id: uid(transaction.vendorId) },
+                { _id: uid(vendorId) },
                 { $set: { subscriptionPlan: 'premium', subscriptionExpiresAt: periodEnd(subscription), updatedAt: new Date() } }
             );
+
+            if (obj.billing_reason === 'subscription_cycle') {
+                await transactions.updateOne(
+                    { stripeInvoiceId: obj.id },
+                    {
+                        $set: {
+                            vendorId,
+                            plan: 'premium',
+                            amount: (obj.amount_paid ?? PREMIUM_PRICE * 100) / 100,
+                            currency: obj.currency || 'usd',
+                            stripeSubscriptionId: subscriptionId,
+                            stripeInvoiceId: obj.id,
+                            status: 'completed',
+                            updatedAt: new Date(),
+                        },
+                        $setOnInsert: {
+                            createdAt: obj.created ? new Date(obj.created * 1000) : new Date(),
+                        },
+                    },
+                    { upsert: true }
+                );
+            }
         }
     }
 
@@ -128,6 +178,7 @@ app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), asyn
                 { _id: uid(vendorId) },
                 { $set: { subscriptionPlan: 'free', subscriptionExpiresAt: null, updatedAt: new Date() } }
             );
+            await enforceFreeLimit(String(vendorId));
         }
     }
 
@@ -147,6 +198,21 @@ app.use(express.json({ limit: '12mb' }));
 const isPremium = (u) => Boolean(u)
     && u.subscriptionPlan === 'premium'
     && (!u.subscriptionExpiresAt || new Date(u.subscriptionExpiresAt).getTime() > Date.now());
+
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const enforceFreeLimit = async (vendorId) => {
+    const extra = await services
+        .find({ vendorId, status: { $in: ['pending', 'approved'] }, isActive: true })
+        .sort({ createdAt: 1 })
+        .skip(FREE_LIMIT)
+        .toArray();
+    if (!extra.length) return;
+    await services.updateMany(
+        { _id: { $in: extra.map((s) => s._id) } },
+        { $set: { isActive: false, updatedAt: new Date() } }
+    );
+};
 
 const serializeUser = (u) => {
     if (!u) return null;
@@ -315,12 +381,14 @@ const getServiceData = (b = {}, partial = false) => {
 const findPublicServices = async (f = {}) => {
     const query = { status: 'approved', isActive: true };
     if (f.category) query.category = f.category;
-    if (f.location) query.location = { $regex: f.location.trim(), $options: 'i' };
+    if (f.location) query.location = { $regex: escapeRegex(f.location.trim()), $options: 'i' };
 
     const list = await services.find(query).toArray();
     const map = await userMap(list.map((s) => s.vendorId));
     const term = String(f.search || '').trim().toLowerCase();
-    let items = list.map((s) => serializeService(s, map[s.vendorId]));
+    let items = list
+        .filter((s) => map[s.vendorId] && !map[s.vendorId].isBlocked)
+        .map((s) => serializeService(s, map[s.vendorId]));
 
     if (term) {
         items = items.filter((i) => [i.serviceName, i.category, i.location, i.vendor?.name, i.vendor?.contactName]
@@ -366,6 +434,7 @@ const verifyToken = async (req, res, next) => {
             { _id: user._id },
             { $set: { subscriptionPlan: 'free', subscriptionExpiresAt: null, updatedAt: new Date() } }
         );
+        await enforceFreeLimit(user._id.toString());
         user.subscriptionPlan = 'free';
         user.subscriptionExpiresAt = null;
     }
@@ -483,7 +552,12 @@ app.get('/api/services/featured', async (req, res) => {
 });
 
 app.get('/api/services/meta', async (req, res) => {
-    const list = await services.find({ status: 'approved', isActive: true }, { projection: { category: 1, location: 1 } }).toArray();
+    const raw = await services.find(
+        { status: 'approved', isActive: true },
+        { projection: { category: 1, location: 1, vendorId: 1 } }
+    ).toArray();
+    const map = await userMap(raw.map((s) => s.vendorId));
+    const list = raw.filter((s) => map[s.vendorId] && !map[s.vendorId].isBlocked);
     res.send({
         success: true,
         categories: CATEGORIES.map((name) => ({ name, count: list.filter((s) => s.category === name).length })),
@@ -503,6 +577,9 @@ app.get('/api/services/:id', async (req, res) => {
     const vendor = ObjectId.isValid(service.vendorId)
         ? await users.findOne({ _id: new ObjectId(service.vendorId) })
         : null;
+    if (!vendor || vendor.isBlocked) {
+        return res.status(404).send({ message: 'Service not found or not available for booking' });
+    }
     res.send({ success: true, service: serializeService(service, vendor) });
 });
 
@@ -565,7 +642,7 @@ app.patch('/api/vendor/services/:id', verifyToken, verifyVendor, async (req, res
         return res.status(400).send({ message: 'No valid service fields were provided' });
     }
 
-    if (existing.status === 'rejected' && ['serviceName', 'category', 'description', 'price', 'location', 'images'].some((k) => data[k] !== undefined)) {
+    if (existing.status !== 'pending' && ['serviceName', 'category', 'description', 'price', 'location', 'images'].some((k) => data[k] !== undefined)) {
         data.status = 'pending';
     }
 
@@ -612,6 +689,12 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
     if (!service) {
         return res.status(400).send({ message: 'This service is not available for booking' });
     }
+    const vendor = ObjectId.isValid(service.vendorId)
+        ? await users.findOne({ _id: new ObjectId(service.vendorId) })
+        : null;
+    if (!vendor || vendor.isBlocked) {
+        return res.status(400).send({ message: 'This service is not available for booking' });
+    }
     if (typeof eventDate !== 'string' || !eventDate.trim() || Number.isNaN(date.getTime())) {
         return res.status(400).send({ message: 'Please provide a valid event date' });
     }
@@ -620,7 +703,17 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
     }
 
     const day = date.toISOString().slice(0, 10);
-    const duplicate = await bookings.findOne({ serviceId, eventDate: day, status: { $in: ['pending', 'accepted'] } });
+    const today = new Date().toISOString().slice(0, 10);
+    if (day < today) {
+        return res.status(400).send({ message: 'Event date cannot be in the past' });
+    }
+    const customerId = req.user._id.toString();
+    const duplicate = await bookings.findOne({
+        serviceId,
+        customerId,
+        eventDate: day,
+        status: { $in: ['pending', 'accepted'] },
+    });
     if (duplicate) {
         return res.status(409).send({ message: 'An active booking request already exists for this service on the selected event date' });
     }
@@ -629,7 +722,7 @@ app.post('/api/bookings', verifyToken, verifyCustomer, async (req, res) => {
     const booking = {
         serviceId,
         vendorId: service.vendorId,
-        customerId: req.user._id.toString(),
+        customerId,
         eventDate: day,
         eventLocation: eventLocation.trim(),
         message: String(message || '').trim(),
@@ -685,7 +778,13 @@ app.patch('/api/customer/bookings/:id/cancel', verifyToken, verifyCustomer, asyn
         return res.status(409).send({ message: 'Only pending booking requests can be cancelled' });
     }
 
-    await bookings.updateOne({ _id }, { $set: { status: 'cancelled', updatedAt: new Date() } });
+    const result = await bookings.updateOne(
+        { _id, status: 'pending' },
+        { $set: { status: 'cancelled', updatedAt: new Date() } }
+    );
+    if (!result.matchedCount) {
+        return res.status(409).send({ message: 'Only pending booking requests can be cancelled' });
+    }
     const [saved] = await addBookingDetails([await bookings.findOne({ _id })]);
     res.send({ success: true, message: 'Booking request cancelled', booking: saved });
 });
@@ -737,8 +836,25 @@ app.patch('/api/vendor/bookings/:id', verifyToken, verifyVendor, async (req, res
     if (booking.status !== 'pending') {
         return res.status(409).send({ message: 'Only pending booking requests can be processed' });
     }
+    if (status === 'accepted') {
+        const conflict = await bookings.findOne({
+            _id: { $ne: _id },
+            serviceId: booking.serviceId,
+            eventDate: booking.eventDate,
+            status: 'accepted',
+        });
+        if (conflict) {
+            return res.status(409).send({ message: 'Another booking is already accepted for this service on the selected event date' });
+        }
+    }
 
-    await bookings.updateOne({ _id }, { $set: { status, updatedAt: new Date() } });
+    const result = await bookings.updateOne(
+        { _id, status: 'pending' },
+        { $set: { status, updatedAt: new Date() } }
+    );
+    if (!result.matchedCount) {
+        return res.status(409).send({ message: 'Only pending booking requests can be processed' });
+    }
     const [saved] = await addBookingDetails([await bookings.findOne({ _id })]);
     res.send({
         success: true,
@@ -844,7 +960,7 @@ app.get('/api/admin/users', verifyToken, verifyAdmin, async (req, res) => {
         query.role = req.query.role;
     }
     if (req.query.search?.trim()) {
-        const regex = { $regex: req.query.search.trim(), $options: 'i' };
+        const regex = { $regex: escapeRegex(req.query.search.trim()), $options: 'i' };
         query.$or = [{ name: regex }, { email: regex }, { businessName: regex }];
     }
 
@@ -1000,6 +1116,15 @@ app.patch('/api/admin/services/:id/status', verifyToken, verifyAdmin, async (req
     });
 });
 
+app.delete('/api/admin/services/:id', verifyToken, verifyAdmin, async (req, res) => {
+    const result = ObjectId.isValid(req.params.id)
+        ? await services.deleteOne({ _id: new ObjectId(req.params.id) })
+        : { deletedCount: 0 };
+    if (!result.deletedCount) return res.status(404).send({ message: 'Service not found' });
+    await bookings.updateMany({ serviceId: req.params.id, status: 'pending' }, { $set: { status: 'cancelled', updatedAt: new Date() } });
+    res.send({ success: true, message: 'Service deleted' });
+});
+
 app.get('/api/admin/transactions', verifyToken, verifyAdmin, async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 8));
@@ -1144,6 +1269,23 @@ app.post('/api/subscription/cancel', verifyToken, verifyVendor, async (req, res)
         success: true,
         message: 'Subscription cancellation requested. Premium access will be removed once confirmed.',
     });
+});
+
+app.use((req, res) => {
+    res.status(404).send({ message: 'Route not found' });
+});
+
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
+        return res.status(400).send({ message: 'Invalid JSON payload' });
+    }
+    if (err.type === 'entity.too.large') {
+        return res.status(413).send({ message: 'Request body is too large' });
+    }
+    const status = Number(err.status || err.statusCode) || 500;
+    if (status >= 500) console.error(err);
+    res.status(status).send({ message: status >= 500 ? 'Internal server error' : (err.message || 'Request failed') });
 });
 
 app.listen(port, () => {
