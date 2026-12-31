@@ -128,6 +128,7 @@ db.users.updateOne({ email: "admin@example.com" }, { $set: { role: "admin" } })
 ## Deployment Notes
 
 - Deploy as a long-running Node web service (Render, Railway, Fly.io, etc.) with build `npm install` and start `npm start`.
-- Set all environment variables above on the host, including `CLIENT_URL` pointing to the deployed Next.js site and `BETTER_AUTH_URL` pointing to the same client origin.
+- Vercel serverless is also supported through `api/index.js` and `vercel.json`; `app.listen` is skipped when `VERCEL` is set. Vercel still requires `CLIENT_URL` to exactly match the deployed client origin (comma-separate multiple origins, with the primary site first) and `BETTER_AUTH_URL` to point to the same client origin.
+- Live deployments must be redeployed after changing environment variables.
 - Ensure `MONGODB_URI` allows connections from the host (MongoDB Atlas network access).
 - Register the production Stripe webhook URL and set `STRIPE_WEBHOOK_SECRET` accordingly.

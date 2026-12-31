@@ -1288,8 +1288,10 @@ app.use((err, req, res, next) => {
     res.status(status).send({ message: status >= 500 ? 'Internal server error' : (err.message || 'Request failed') });
 });
 
-app.listen(port, () => {
-    console.log(`WedPlan server is running on port ${port}`);
-});
+if (!process.env.VERCEL) {
+    app.listen(port, () => {
+        console.log(`WedPlan server is running on port ${port}`);
+    });
+}
 
 export default app;
