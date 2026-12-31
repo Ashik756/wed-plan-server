@@ -642,7 +642,10 @@ app.patch('/api/vendor/services/:id', verifyToken, verifyVendor, async (req, res
         return res.status(400).send({ message: 'No valid service fields were provided' });
     }
 
-    if (existing.status !== 'pending' && ['serviceName', 'category', 'description', 'price', 'location', 'images'].some((k) => data[k] !== undefined)) {
+    const contentChanged = ['serviceName', 'category', 'description', 'price', 'location', 'images']
+        .some((k) => data[k] !== undefined && JSON.stringify(data[k]) !== JSON.stringify(existing[k]));
+
+    if (existing.status !== 'pending' && contentChanged) {
         data.status = 'pending';
     }
 
